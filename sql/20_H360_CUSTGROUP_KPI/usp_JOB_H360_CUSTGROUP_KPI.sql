@@ -5,9 +5,10 @@
    usp_H360_KPI_BuildDM        建立某一天的 DM（ODS_B/ODS_S → DW → DM）
                                原 SQL「最新日」「上月底日」各貼一份 → 收斂成一支，呼叫兩次
    usp_JOB_H360_CUSTGROUP_KPI  主流程：
-       日統計 + 月統計 → 先寫 STG_H360_SUMMARY（暫存）
+       日統計 + 月統計 → 先寫 #STG（暫存表，欄位同 H360_SUMMARY）
        → 檢核 OK → 一個交易內更新正式表 H360_SUMMARY
-       → 最新日 vs 上月底日 13 項指標寫入 ETL_CHECK_RESULT → 信件內容
+       → 最新日 vs 上月底日 13 項指標寫入 ETL_RUN_DETAIL → 信件內容
+       （每次算出來的完整數字也留在 ETL_RUN_LOG.MAIL_BODY_HTML，可追溯）
    業務邏輯（客群判斷、HS_SV、同意數…）與原 SQL 相同，只調整結構
    執行：EXEC dbo.usp_ETL_Run @JobCode = 'H360_CUSTGROUP_KPI';
    ===================================================================== */
@@ -178,14 +179,13 @@ BEGIN
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
-    DECLARE @JobCode      varchar(50) = 'H360_CUSTGROUP_KPI';
     DECLARE @DATA_DATE    char(8)     = dbo.fn_ETL_Param(@RunId, 'DATA_DATE');
     DECLARE @BASE_DATE    char(8)     = dbo.fn_ETL_Param(@RunId, 'BASE_DATE');
     DECLARE @B360_M_TABLE sysname     = dbo.fn_ETL_Param(@RunId, 'B360_M_TABLE');
     DECLARE @DSM_TABLE    sysname     = dbo.fn_ETL_Param(@RunId, 'DSM_TABLE');
     DECLARE @KPI_START_YM char(6)     = dbo.fn_ETL_Param(@RunId, 'KPI_START_YM');
     DECLARE @SQL nvarchar(max), @Tpl nvarchar(max), @Rows bigint, @Msg nvarchar(2000),
-            @Html nvarchar(max), @YM varchar(8), @KeepDays int;
+            @Html nvarchar(max), @YM varchar(8);
 
     /* -----------------------------------------------------------------
        Step 10. 檢查來源表（缺什麼一次列出來）
@@ -208,10 +208,6 @@ BEGIN
         THROW 52001, @Msg, 1;
     END;
 
-    -- 暫存表只留 KEEP_DAYS 內的執行結果（可追溯，又不會無限長大）
-    SELECT @KeepDays = KEEP_DAYS FROM dbo.ETL_JOB_CONFIG WHERE JOB_CODE = @JobCode;
-    DELETE FROM dbo.STG_H360_SUMMARY WHERE CREATED_AT < DATEADD(DAY, -@KeepDays, SYSDATETIME()) OR RUN_ID = @RunId;
-
     SET @Msg = N'最新日 ' + @DATA_DATE + N'、上月底日 ' + @BASE_DATE + N'、' + @B360_M_TABLE + N'、' + @DSM_TABLE;
     EXEC dbo.usp_ETL_StepLog @RunId, 10, NULL, 'END', NULL, @Msg;
 
@@ -223,9 +219,28 @@ BEGIN
         EXEC dbo.usp_H360_KPI_BuildDM @RunId, 30, @BASE_DATE, @B360_M_TABLE;
 
     /* -----------------------------------------------------------------
-       Step 40. 日統計 → STG（原本 13 個子查詢 × 2 份，改成一次 GROUP BY，結果相同）
+       Step 40. 日統計 → 暫存表（原本 13 個子查詢 × 2 份，改成一次 GROUP BY，結果相同）
        ----------------------------------------------------------------- */
-    EXEC dbo.usp_ETL_StepLog @RunId, 40, N'日統計（最新日 + 上月底日）→ STG', 'START';
+    EXEC dbo.usp_ETL_StepLog @RunId, 40, N'日統計（最新日 + 上月底日）→ 暫存表', 'START';
+
+    -- 暫存表：這次算出來的日資料 + 月資料，檢核 OK 才整批換進 H360_SUMMARY
+    CREATE TABLE #STG
+    (
+        YYYYMM                   char(8) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY,  -- 6 碼 = 月資料；8 碼 = 日資料
+        [銀證自然人共同戶]       int NULL,
+        [總人數]                 int NULL,
+        [純銀行客戶人數]         int NULL,
+        [純證券客戶人數]         int NULL,
+        [銀證共同戶_數位戶_大戶投] int NULL,
+        [H360數位客戶]           int NULL,
+        [純銀行網銀會員]         int NULL,
+        [純證券電子戶]           int NULL,
+        [銀證共同戶同意筆數]     int NULL,
+        [共同戶大戶]             int NULL,
+        [共同戶大戶投]           int NULL,
+        [共同戶大戶or大戶投]     int NULL,
+        [同意數]                 int NULL
+    );
 
     CREATE TABLE #AGREE (ID nvarchar(20) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
     SET @SQL = N'INSERT INTO #AGREE (ID)
@@ -233,14 +248,13 @@ BEGIN
                  WHERE IsAgree = ''1'' AND customer IS NOT NULL;';
     EXEC sys.sp_executesql @SQL;
 
-    INSERT INTO dbo.STG_H360_SUMMARY
+    INSERT INTO #STG
     (
-        RUN_ID, YYYYMM, 銀證自然人共同戶, 總人數, 純銀行客戶人數, 純證券客戶人數, 銀證共同戶_數位戶_大戶投,
+        YYYYMM, 銀證自然人共同戶, 總人數, 純銀行客戶人數, 純證券客戶人數, 銀證共同戶_數位戶_大戶投,
         H360數位客戶, 純銀行網銀會員, 純證券電子戶, 銀證共同戶同意筆數,
         共同戶大戶, 共同戶大戶投, [共同戶大戶or大戶投], 同意數
     )
     SELECT
-        @RunId,
         D.YYYYMMDD,
         COUNT(DISTINCT CASE WHEN D.HS_SV = 'H'                                    THEN D.ID END),  -- 銀證自然人共同戶
         COUNT(DISTINCT CASE WHEN D.HS_SV IN ('B','S','H')                         THEN D.ID END),  -- 總人數
@@ -268,11 +282,11 @@ BEGIN
     EXEC dbo.usp_ETL_StepLog @RunId, 40, NULL, 'END', @Rows, @Msg;
 
     /* -----------------------------------------------------------------
-       Step 50. 月統計 → STG
+       Step 50. 月統計 → 暫存表
        a~h：A16_DW_BASE_EX_ACU 一次 GROUP BY（原本 8 個子查詢）
        同意數：每月對應 HDS.H360_DSM_YYYYMM（原本用 FOR XML 拼一大段 UNION ALL → 改為逐月執行，好除錯）
        ----------------------------------------------------------------- */
-    EXEC dbo.usp_ETL_StepLog @RunId, 50, N'月統計（A16/A15 + DSM 月表）→ STG', 'START';
+    EXEC dbo.usp_ETL_StepLog @RunId, 50, N'月統計（A16/A15 + DSM 月表）→ 暫存表', 'START';
 
     CREATE TABLE #M
     (
@@ -382,14 +396,14 @@ BEGIN
     CLOSE mcur;
     DEALLOCATE mcur;
 
-    INSERT INTO dbo.STG_H360_SUMMARY
+    INSERT INTO #STG
     (
-        RUN_ID, YYYYMM, 銀證自然人共同戶, 總人數, 純銀行客戶人數, 純證券客戶人數, 銀證共同戶_數位戶_大戶投,
+        YYYYMM, 銀證自然人共同戶, 總人數, 純銀行客戶人數, 純證券客戶人數, 銀證共同戶_數位戶_大戶投,
         H360數位客戶, 純銀行網銀會員, 純證券電子戶, 銀證共同戶同意筆數,
         共同戶大戶, 共同戶大戶投, [共同戶大戶or大戶投], 同意數
     )
     SELECT
-        @RunId, M.YYYYMM, M.銀證自然人共同戶, M.總人數, M.純銀行客戶人數, M.純證券客戶人數, M.銀證共同戶_數位戶_大戶投,
+        M.YYYYMM, M.銀證自然人共同戶, M.總人數, M.純銀行客戶人數, M.純證券客戶人數, M.銀證共同戶_數位戶_大戶投,
         M.H360數位客戶, M.純銀行網銀會員, M.純證券電子戶,
         ISNULL(A.銀證共同戶同意筆數, 0), ISNULL(A.共同戶大戶, 0), ISNULL(A.共同戶大戶投, 0),
         ISNULL(A.[共同戶大戶or大戶投], 0), ISNULL(A.同意數, 0)
@@ -405,14 +419,14 @@ BEGIN
        Step 60. 暫存表檢核 → OK 才更新正式表 H360_SUMMARY（同一個交易）
        原邏輯：月資料全部重算、日資料只留「最新日 + 上月底日」→ 等同整批換新
        ----------------------------------------------------------------- */
-    EXEC dbo.usp_ETL_StepLog @RunId, 60, N'STG 檢核 → 更新 H360_SUMMARY', 'START';
+    EXEC dbo.usp_ETL_StepLog @RunId, 60, N'暫存表檢核 → 更新 H360_SUMMARY', 'START';
 
-    IF NOT EXISTS (SELECT 1 FROM dbo.STG_H360_SUMMARY WHERE RUN_ID = @RunId AND YYYYMM = @DATA_DATE)
+    IF NOT EXISTS (SELECT 1 FROM #STG WHERE YYYYMM = @DATA_DATE)
     BEGIN
         SET @Msg = N'最新日 ' + @DATA_DATE + N' 沒有算出銀證共同戶（0 人），正式表不更新，請檢查 S360_D_ / B360_D_ 日檔內容';
         THROW 52003, @Msg, 1;
     END;
-    IF NOT EXISTS (SELECT 1 FROM dbo.STG_H360_SUMMARY WHERE RUN_ID = @RunId AND LEN(YYYYMM) = 6)
+    IF NOT EXISTS (SELECT 1 FROM #STG WHERE LEN(YYYYMM) = 6)
         THROW 52004, N'月資料 0 筆（A16_DW_BASE_EX_ACU 沒有起始年月之後的資料），正式表不更新', 1;
 
     BEGIN TRANSACTION;
@@ -430,8 +444,7 @@ BEGIN
             YYYYMM, 銀證自然人共同戶, 總人數, 純銀行客戶人數, 純證券客戶人數, 銀證共同戶_數位戶_大戶投,
             H360數位客戶, 純銀行網銀會員, 純證券電子戶, 銀證共同戶同意筆數,
             共同戶大戶, 共同戶大戶投, [共同戶大戶or大戶投], 同意數
-        FROM dbo.STG_H360_SUMMARY
-        WHERE RUN_ID = @RunId;
+        FROM #STG;
         SET @Rows = @@ROWCOUNT;
 
     COMMIT TRANSACTION;
@@ -445,13 +458,13 @@ BEGIN
        ----------------------------------------------------------------- */
     EXEC dbo.usp_ETL_StepLog @RunId, 70, N'寫入檢核結果', 'START';
 
-    DELETE FROM dbo.ETL_CHECK_RESULT WHERE RUN_ID = @RunId;
+    DELETE FROM dbo.ETL_RUN_DETAIL WHERE RUN_ID = @RunId AND ITEM_TYPE = 'CHECK';
 
-    INSERT INTO dbo.ETL_CHECK_RESULT
-           (RUN_ID, JOB_CODE, CHECK_GROUP, SORT_NO, DATA_DATE, PRE_DATA_DATE, DIM1, CUR_VALUE, PRE_VALUE)
-    SELECT @RunId, @JobCode, 'KPI_DAY_VS_MONTHEND', V.SORT_NO, @DATA_DATE, @BASE_DATE, V.METRIC, V.CUR_V, V.PRE_V
-    FROM      (SELECT * FROM dbo.STG_H360_SUMMARY WHERE RUN_ID = @RunId AND YYYYMM = @DATA_DATE) C
-    LEFT JOIN (SELECT * FROM dbo.STG_H360_SUMMARY WHERE RUN_ID = @RunId AND YYYYMM = @BASE_DATE) P ON 1 = 1
+    INSERT INTO dbo.ETL_RUN_DETAIL
+           (RUN_ID, ITEM_TYPE, ITEM_GROUP, SORT_NO, DATA_DATE, PRE_DATA_DATE, ITEM_NAME, CUR_VALUE, PRE_VALUE, STATUS)
+    SELECT @RunId, 'CHECK', 'KPI_DAY_VS_MONTHEND', V.SORT_NO, @DATA_DATE, @BASE_DATE, V.METRIC, V.CUR_V, V.PRE_V, 'INFO'
+    FROM      (SELECT * FROM #STG WHERE YYYYMM = @DATA_DATE) C
+    LEFT JOIN (SELECT * FROM #STG WHERE YYYYMM = @BASE_DATE) P ON 1 = 1
     CROSS APPLY (VALUES
         ( 1, N'銀證自然人共同戶',         C.銀證自然人共同戶,         P.銀證自然人共同戶),
         ( 2, N'總人數',                   C.總人數,                   P.總人數),
@@ -468,9 +481,9 @@ BEGIN
         (13, N'同意數',                   C.同意數,                   P.同意數)
     ) V (SORT_NO, METRIC, CUR_V, PRE_V);
 
-    INSERT INTO dbo.ETL_CHECK_RESULT
-           (RUN_ID, JOB_CODE, CHECK_GROUP, SORT_NO, DATA_DATE, DIM1, CUR_VALUE, PRE_VALUE, CHECK_STATUS, CHECK_MSG)
-    SELECT @RunId, @JobCode, 'KPI_CONSISTENCY',
+    INSERT INTO dbo.ETL_RUN_DETAIL
+           (RUN_ID, ITEM_TYPE, ITEM_GROUP, SORT_NO, DATA_DATE, ITEM_NAME, CUR_VALUE, PRE_VALUE, STATUS, MSG)
+    SELECT @RunId, 'CHECK', 'KPI_CONSISTENCY',
            ROW_NUMBER() OVER (ORDER BY LEN(RTRIM(YYYYMM)) DESC, YYYYMM DESC),
            RTRIM(YYYYMM), RTRIM(YYYYMM),
            總人數,
@@ -479,10 +492,9 @@ BEGIN
                 THEN 'INFO' ELSE 'WARN' END,
            CASE WHEN 總人數 = ISNULL(純銀行客戶人數, 0) + ISNULL(純證券客戶人數, 0) + ISNULL(銀證自然人共同戶, 0)
                 THEN N'一致' ELSE N'不一致：同一 ID 可能被分到多個客群' END
-    FROM dbo.STG_H360_SUMMARY
-    WHERE RUN_ID = @RunId;
+    FROM #STG;
 
-    SELECT @Rows = COUNT(*) FROM dbo.ETL_CHECK_RESULT WHERE RUN_ID = @RunId;
+    SELECT @Rows = COUNT(*) FROM dbo.ETL_RUN_DETAIL WHERE RUN_ID = @RunId AND ITEM_TYPE = 'CHECK';
     EXEC dbo.usp_ETL_StepLog @RunId, 70, NULL, 'END', @Rows, N'KPI_DAY_VS_MONTHEND + KPI_CONSISTENCY';
 
     /* -----------------------------------------------------------------
@@ -497,9 +509,9 @@ BEGIN
                 + N'、同意數 ' + FORMAT(C.同意數, N'N0', N'en-US')
                 + N'；上月底 ' + @BASE_DATE + N'：銀證自然人共同戶 ' + ISNULL(FORMAT(P.銀證自然人共同戶, N'N0', N'en-US'), N'-')
                 + N'；月資料 ' + (SELECT MIN(RTRIM(YYYYMM)) + N'~' + MAX(RTRIM(YYYYMM))
-                                  FROM dbo.STG_H360_SUMMARY WHERE RUN_ID = @RunId AND LEN(YYYYMM) = 6)
-    FROM      (SELECT * FROM dbo.STG_H360_SUMMARY WHERE RUN_ID = @RunId AND YYYYMM = @DATA_DATE) C
-    LEFT JOIN (SELECT * FROM dbo.STG_H360_SUMMARY WHERE RUN_ID = @RunId AND YYYYMM = @BASE_DATE) P ON 1 = 1;
+                                  FROM #STG WHERE LEN(YYYYMM) = 6)
+    FROM      (SELECT * FROM #STG WHERE YYYYMM = @DATA_DATE) C
+    LEFT JOIN (SELECT * FROM #STG WHERE YYYYMM = @BASE_DATE) P ON 1 = 1;
 
     -- 客群統計大表（與原 Pentaho 信件相同欄位，日資料在上、月資料在下）
     DECLARE @TH  nvarchar(200) = N'<th style="border:1px solid #d9d9d9;padding:4px 8px;background:#f2f2f2;">';
@@ -528,22 +540,21 @@ BEGIN
                  + @TDR + ISNULL(FORMAT(共同戶大戶投,             N'N0', N'en-US'), N'') + N'</td>'
                  + @TDR + ISNULL(FORMAT([共同戶大戶or大戶投],     N'N0', N'en-US'), N'') + N'</td>'
                  + @TDR + ISNULL(FORMAT(同意數,                   N'N0', N'en-US'), N'') + N'</td></tr>'
-            FROM dbo.STG_H360_SUMMARY
-            WHERE RUN_ID = @RunId
+            FROM #STG
             ORDER BY YYYYMM DESC
             FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), N'')
         + N'</table><p style="font-size:12px;color:#888888;">藍底 = 日資料（最新日、上月底日）；其餘為月資料</p>'
         + dbo.fn_ETL_ResultHtml(@RunId, 'KPI_DAY_VS_MONTHEND',
               N'(二) 最新日 ' + @DATA_DATE + N' vs 上月底日 ' + @BASE_DATE,
               N'指標', N'最新日', N'上月底日')
-        + CASE WHEN EXISTS (SELECT 1 FROM dbo.ETL_CHECK_RESULT
-                            WHERE RUN_ID = @RunId AND CHECK_GROUP = 'KPI_CONSISTENCY' AND CHECK_STATUS = 'WARN')
+        + CASE WHEN EXISTS (SELECT 1 FROM dbo.ETL_RUN_DETAIL
+                            WHERE RUN_ID = @RunId AND ITEM_TYPE = 'CHECK' AND ITEM_GROUP = 'KPI_CONSISTENCY' AND STATUS = 'WARN')
                THEN dbo.fn_ETL_ResultHtml(@RunId, 'KPI_CONSISTENCY',
                         N'(三) 一致性檢核：總人數 = 純銀行 + 純證券 + 共同戶（有不一致，黃底）',
                         N'資料期間', N'總人數', N'三類加總')
                ELSE N'<p style="margin:18px 0 6px 0;"><b>(三) 一致性檢核：總人數 = 純銀行 + 純證券 + 共同戶</b>　'
-                  + N'全部 ' + CAST((SELECT COUNT(*) FROM dbo.ETL_CHECK_RESULT
-                                     WHERE RUN_ID = @RunId AND CHECK_GROUP = 'KPI_CONSISTENCY') AS nvarchar(10))
+                  + N'全部 ' + CAST((SELECT COUNT(*) FROM dbo.ETL_RUN_DETAIL
+                                     WHERE RUN_ID = @RunId AND ITEM_TYPE = 'CHECK' AND ITEM_GROUP = 'KPI_CONSISTENCY') AS nvarchar(10))
                   + N' 期一致 ✔</p>'
           END;
 

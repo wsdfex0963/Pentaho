@@ -3,7 +3,7 @@
    ---------------------------------------------------------------------
    fn_ETL_Param       讀「這次執行」的參數值
    fn_ETL_PickBizDay  找營業日（且 S360_D_ / B360_D_ 日檔都已產生）
-   fn_ETL_ResultHtml  把 ETL_CHECK_RESULT 的某一群組畫成 HTML 表格（信件用）
+   fn_ETL_ResultHtml  把 ETL_RUN_DETAIL 某一個檢核群組畫成 HTML 表格（信件用）
    ===================================================================== */
 USE [H360_WORK];
 GO
@@ -25,10 +25,11 @@ AS
 BEGIN
     RETURN
     (
-        SELECT PARAM_VALUE
-        FROM   dbo.ETL_RUN_PARAM
-        WHERE  RUN_ID = @RunId
-          AND  PARAM_NAME = @ParamName
+        SELECT TOP (1) ITEM_VALUE
+        FROM   dbo.ETL_RUN_DETAIL
+        WHERE  RUN_ID    = @RunId
+          AND  ITEM_TYPE = 'PARAM'
+          AND  ITEM_NAME = @ParamName
     );
 END;
 GO
@@ -66,7 +67,7 @@ GO
 
 /* ---------------------------------------------------------------------
    fn_ETL_ResultHtml
-   @DimHeaders：維度欄名，用 | 分隔，欄數 = DIM1 ~ DIMn
+   @DimHeaders：維度欄名，用 | 分隔，第 1 欄 = ITEM_NAME，之後依序 DIM2 ~ DIM5
    產出欄位：維度欄 + 本期 + 前期 + 差額 + 變動% + 檢核狀態
    WARN 列會用黃底標示
    --------------------------------------------------------------------- */
@@ -91,8 +92,8 @@ BEGIN
     SET @Rows =
     (
         SELECT
-              CASE r.CHECK_STATUS WHEN 'WARN' THEN N'<tr style="background:#fff2cc;">' ELSE N'<tr>' END
-            + @TD + ISNULL(r.DIM1, N'') + N'</td>'
+              CASE r.STATUS WHEN 'WARN' THEN N'<tr style="background:#fff2cc;">' ELSE N'<tr>' END
+            + @TD + ISNULL(r.ITEM_NAME, N'') + N'</td>'
             + CASE WHEN @DimCnt >= 2 THEN @TD + ISNULL(r.DIM2, N'') + N'</td>' ELSE N'' END
             + CASE WHEN @DimCnt >= 3 THEN @TD + ISNULL(r.DIM3, N'') + N'</td>' ELSE N'' END
             + CASE WHEN @DimCnt >= 4 THEN @TD + ISNULL(r.DIM4, N'') + N'</td>' ELSE N'' END
@@ -104,11 +105,12 @@ BEGIN
                           WHEN r.DIFF_PCT IS NULL THEN N''
                           ELSE CASE WHEN r.DIFF_PCT > 0 THEN N'+' ELSE N'' END
                                + FORMAT(r.DIFF_PCT, N'0.##', N'en-US') + N'%' END + N'</td>'
-            + @TD + r.CHECK_STATUS + ISNULL(N'：' + r.CHECK_MSG, N'') + N'</td>'
+            + @TD + r.STATUS + ISNULL(N'：' + r.MSG, N'') + N'</td>'
             + N'</tr>'
-        FROM  dbo.ETL_CHECK_RESULT r
-        WHERE r.RUN_ID = @RunId
-          AND r.CHECK_GROUP = @CheckGroup
+        FROM  dbo.ETL_RUN_DETAIL r
+        WHERE r.RUN_ID     = @RunId
+          AND r.ITEM_TYPE  = 'CHECK'
+          AND r.ITEM_GROUP = @CheckGroup
         ORDER BY r.SORT_NO
         FOR XML PATH(''), TYPE
     ).value('.', 'nvarchar(max)');

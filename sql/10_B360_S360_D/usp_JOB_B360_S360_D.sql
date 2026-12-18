@@ -6,7 +6,7 @@
      B360關鍵指標v3.sql      → Step 30
      B360_S360日檔檢核v3.sql → Step 40（用分組加總算筆數，不再重掃大表）
    日期參數：CUR_DATE / PRE_DATE（由 usp_ETL_ResolveDateParam 依 ETL_DATE_PARAM 推算）
-   產出    ：ETL_CHECK_RESULT（S360_KPI / B360_KPI / DAILY_CNT）+ 信件內容
+   產出    ：ETL_RUN_DETAIL 檢核結果（S360_KPI / B360_KPI / DAILY_CNT）+ 信件內容
    只讀來源、不改任何正式表 → 隨時可重跑
    執行    ：EXEC dbo.usp_ETL_Run @JobCode = 'B360_S360_D';（不要直接呼叫本 SP）
    ===================================================================== */
@@ -23,7 +23,6 @@ BEGIN
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
 
-    DECLARE @JobCode  varchar(50) = 'B360_S360_D';
     DECLARE @CUR_DATE char(8)     = dbo.fn_ETL_Param(@RunId, 'CUR_DATE');
     DECLARE @PRE_DATE char(8)     = dbo.fn_ETL_Param(@RunId, 'PRE_DATE');
     DECLARE @SQL nvarchar(max), @Tpl nvarchar(max), @Rows bigint, @Msg nvarchar(2000), @Html nvarchar(max);
@@ -180,15 +179,15 @@ BEGIN
        ----------------------------------------------------------------- */
     EXEC dbo.usp_ETL_StepLog @RunId, 40, N'寫入檢核結果', 'START';
 
-    DELETE FROM dbo.ETL_CHECK_RESULT WHERE RUN_ID = @RunId;
+    DELETE FROM dbo.ETL_RUN_DETAIL WHERE RUN_ID = @RunId AND ITEM_TYPE = 'CHECK';
 
-    INSERT INTO dbo.ETL_CHECK_RESULT
-           (RUN_ID, JOB_CODE, CHECK_GROUP, SORT_NO, DATA_DATE, PRE_DATA_DATE,
-            DIM1, DIM2, DIM3, DIM4, DIM5, CUR_VALUE, PRE_VALUE)
-    SELECT @RunId, @JobCode, K.SRC + '_KPI',
+    INSERT INTO dbo.ETL_RUN_DETAIL
+           (RUN_ID, ITEM_TYPE, ITEM_GROUP, SORT_NO, DATA_DATE, PRE_DATA_DATE,
+            ITEM_NAME, DIM2, DIM3, DIM4, DIM5, CUR_VALUE, PRE_VALUE, STATUS)
+    SELECT @RunId, 'CHECK', K.SRC + '_KPI',
            ROW_NUMBER() OVER (PARTITION BY K.SRC ORDER BY K.DIM1, K.DIM2, K.DIM3, K.DIM4, K.DIM5),
            @CUR_DATE, @PRE_DATE,
-           K.DIM1, K.DIM2, K.DIM3, K.DIM4, K.DIM5, K.CUR_CNT, K.PRE_CNT
+           K.DIM1, K.DIM2, K.DIM3, K.DIM4, K.DIM5, K.CUR_CNT, K.PRE_CNT, 'INFO'
     FROM
     (
         SELECT SRC, DIM1, DIM2, DIM3, DIM4, DIM5,
@@ -198,19 +197,20 @@ BEGIN
         GROUP BY SRC, DIM1, DIM2, DIM3, DIM4, DIM5
     ) K;
 
-    INSERT INTO dbo.ETL_CHECK_RESULT
-           (RUN_ID, JOB_CODE, CHECK_GROUP, SORT_NO, DATA_DATE, PRE_DATA_DATE, DIM1, DIM2, CUR_VALUE, PRE_VALUE)
-    SELECT @RunId, @JobCode, 'DAILY_CNT',
+    INSERT INTO dbo.ETL_RUN_DETAIL
+           (RUN_ID, ITEM_TYPE, ITEM_GROUP, SORT_NO, DATA_DATE, PRE_DATA_DATE, ITEM_NAME, DIM2, CUR_VALUE, PRE_VALUE, STATUS)
+    SELECT @RunId, 'CHECK', 'DAILY_CNT',
            CASE SRC WHEN 'S360' THEN 1 ELSE 2 END,
            @CUR_DATE, @PRE_DATE,
            SRC + N'_D_' + @CUR_DATE,
            SRC + N'_D_' + @PRE_DATE,
            SUM(CASE WHEN PERIOD = 'CUR' THEN CNT ELSE 0 END),
-           SUM(CASE WHEN PERIOD = 'PRE' THEN CNT ELSE 0 END)
+           SUM(CASE WHEN PERIOD = 'PRE' THEN CNT ELSE 0 END),
+           'INFO'
     FROM   #KPI
     GROUP BY SRC;
 
-    SELECT @Rows = COUNT(*) FROM dbo.ETL_CHECK_RESULT WHERE RUN_ID = @RunId;
+    SELECT @Rows = COUNT(*) FROM dbo.ETL_RUN_DETAIL WHERE RUN_ID = @RunId AND ITEM_TYPE = 'CHECK';
     EXEC dbo.usp_ETL_StepLog @RunId, 40, NULL, 'END', @Rows, N'S360_KPI + B360_KPI + DAILY_CNT';
 
     /* -----------------------------------------------------------------
@@ -221,11 +221,11 @@ BEGIN
     EXEC dbo.usp_ETL_EvalCheck @RunId;
 
     SET @Msg = STUFF((
-        SELECT N'；' + DIM1 + N' ' + FORMAT(CUR_VALUE, N'N0', N'en-US') + N' 筆（前期 '
+        SELECT N'；' + ITEM_NAME + N' ' + FORMAT(CUR_VALUE, N'N0', N'en-US') + N' 筆（前期 '
              + FORMAT(PRE_VALUE, N'N0', N'en-US') + N'，'
              + ISNULL(CASE WHEN DIFF_PCT > 0 THEN N'+' ELSE N'' END + FORMAT(DIFF_PCT, N'0.##', N'en-US') + N'%', N'-') + N'）'
-        FROM  dbo.ETL_CHECK_RESULT
-        WHERE RUN_ID = @RunId AND CHECK_GROUP = 'DAILY_CNT'
+        FROM  dbo.ETL_RUN_DETAIL
+        WHERE RUN_ID = @RunId AND ITEM_TYPE = 'CHECK' AND ITEM_GROUP = 'DAILY_CNT'
         ORDER BY SORT_NO
         FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 1, N'');
 

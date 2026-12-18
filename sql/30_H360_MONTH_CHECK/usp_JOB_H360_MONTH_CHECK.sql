@@ -4,7 +4,7 @@
    ---------------------------------------------------------------------
    日期參數：CUT_MONTH（上個月，ETL_DATE_PARAM 設定）
    檢核項目：B360_M、B360_S3VIP、S360_M、L360(MTB01_His)、T360(SITC360_YYYYMM)
-   上月筆數：取自 ETL_CHECK_RESULT 歷史（同一支 Job 上個月的結果），不用再掃一次大表
+   上月筆數：取自 ETL_RUN_DETAIL 歷史（同一支 Job 上個月的檢核結果），不用再掃一次大表
    只讀來源、不改任何正式表 → 隨時可重跑
    執行    ：EXEC dbo.usp_ETL_Run @JobCode = 'H360_MONTH_CHECK';
    ===================================================================== */
@@ -51,13 +51,13 @@ BEGIN
         THROW 53001, @Msg, 1;
     END;
 
-    -- 實際用到的來源表記進 ETL_RUN_PARAM（資料血緣：之後查得到這次看的是哪張表）
-    DELETE FROM dbo.ETL_RUN_PARAM WHERE RUN_ID = @RunId AND VALUE_SOURCE = 'DERIVED';
-    INSERT INTO dbo.ETL_RUN_PARAM (RUN_ID, PARAM_NAME, SORT_NO, PARAM_VALUE, VALUE_SOURCE, DESCRIPTION)
-    VALUES (@RunId, 'B360_M_TABLE', 910, N'B360_archive.dbo.' + @B360M, 'DERIVED', N'B360 月檔（表名在 B360 找、筆數在 B360_archive 算，同原邏輯）'),
-           (@RunId, 'S360_M_TABLE', 920, N'S360.dbo.' + @S360M,         'DERIVED', N'S360 月檔'),
-           (@RunId, 'T360_TABLE',   930, ISNULL(N'T360_archive.' + @T360Schema + N'.' + @T360, N'（不存在）T360_archive..' + @T360),
-                                         'DERIVED', N'T360 月表（不存在時標 WARN，不中斷）');
+    -- 實際用到的來源表也記成參數（資料血緣：之後查得到這次看的是哪張表）
+    DELETE FROM dbo.ETL_RUN_DETAIL WHERE RUN_ID = @RunId AND ITEM_TYPE = 'PARAM' AND STATUS = 'DERIVED';
+    INSERT INTO dbo.ETL_RUN_DETAIL (RUN_ID, ITEM_TYPE, ITEM_GROUP, SORT_NO, ITEM_NAME, ITEM_VALUE, STATUS, MSG)
+    VALUES (@RunId, 'PARAM', 'PARAM', 910, N'B360_M_TABLE', N'B360_archive.dbo.' + @B360M, 'DERIVED', N'B360 月檔（表名在 B360 找、筆數在 B360_archive 算，同原邏輯）'),
+           (@RunId, 'PARAM', 'PARAM', 920, N'S360_M_TABLE', N'S360.dbo.' + @S360M,         'DERIVED', N'S360 月檔'),
+           (@RunId, 'PARAM', 'PARAM', 930, N'T360_TABLE',   ISNULL(N'T360_archive.' + @T360Schema + N'.' + @T360, N'（不存在）T360_archive..' + @T360),
+                                                            'DERIVED', N'T360 月表（不存在時標 WARN，不中斷）');
 
     SET @Msg = @B360M + N'、' + @S360M + N'、T360 ' + CASE WHEN @T360Schema IS NULL THEN N'無資料' ELSE N'有資料' END;
     EXEC dbo.usp_ETL_StepLog @RunId, 10, NULL, 'END', NULL, @Msg;
@@ -111,12 +111,12 @@ BEGIN
        ----------------------------------------------------------------- */
     EXEC dbo.usp_ETL_StepLog @RunId, 30, N'寫入檢核結果', 'START';
 
-    DELETE FROM dbo.ETL_CHECK_RESULT WHERE RUN_ID = @RunId;
+    DELETE FROM dbo.ETL_RUN_DETAIL WHERE RUN_ID = @RunId AND ITEM_TYPE = 'CHECK';
 
-    INSERT INTO dbo.ETL_CHECK_RESULT
-           (RUN_ID, JOB_CODE, CHECK_GROUP, SORT_NO, DATA_DATE, PRE_DATA_DATE, DIM1, DIM2,
-            CUR_VALUE, PRE_VALUE, CHECK_STATUS, CHECK_MSG)
-    SELECT @RunId, @JobCode, 'MONTH_CNT', C.SORT_NO, @CUT_MONTH, @PrevMonth, C.ITEM, C.SRC_TABLE,
+    INSERT INTO dbo.ETL_RUN_DETAIL
+           (RUN_ID, ITEM_TYPE, ITEM_GROUP, SORT_NO, DATA_DATE, PRE_DATA_DATE, ITEM_NAME, DIM2,
+            CUR_VALUE, PRE_VALUE, STATUS, MSG)
+    SELECT @RunId, 'CHECK', 'MONTH_CNT', C.SORT_NO, @CUT_MONTH, @PrevMonth, C.ITEM, C.SRC_TABLE,
            C.CNT, H.CUR_VALUE,
            CASE WHEN C.CNT IS NULL OR C.CNT = 0 THEN 'WARN' ELSE 'INFO' END,
            CASE WHEN C.CNT = 0 THEN ISNULL(C.MSG + N'；', N'') + N'本月 0 筆'
@@ -125,11 +125,12 @@ BEGIN
     OUTER APPLY
     (
         SELECT TOP (1) R.CUR_VALUE
-        FROM   dbo.ETL_CHECK_RESULT R
+        FROM   dbo.ETL_RUN_DETAIL R
         JOIN   dbo.ETL_RUN_LOG L ON L.RUN_ID = R.RUN_ID
-        WHERE  R.JOB_CODE    = @JobCode
-          AND  R.CHECK_GROUP = 'MONTH_CNT'
-          AND  R.DIM1        = C.ITEM
+        WHERE  L.JOB_CODE    = @JobCode
+          AND  R.ITEM_TYPE   = 'CHECK'
+          AND  R.ITEM_GROUP  = 'MONTH_CNT'
+          AND  R.ITEM_NAME   = C.ITEM
           AND  R.DATA_DATE   = @PrevMonth
           AND  L.STATUS IN ('SUCCESS', 'WARN')
         ORDER BY R.RUN_ID DESC
@@ -146,18 +147,18 @@ BEGIN
     EXEC dbo.usp_ETL_EvalCheck @RunId;
 
     SET @Msg = N'資料月份 ' + @CUT_MONTH + N'：' + STUFF((
-        SELECT N'、' + DIM1 + N' ' + ISNULL(FORMAT(CUR_VALUE, N'N0', N'en-US'), N'無資料')
-        FROM  dbo.ETL_CHECK_RESULT
-        WHERE RUN_ID = @RunId AND CHECK_GROUP = 'MONTH_CNT'
+        SELECT N'、' + ITEM_NAME + N' ' + ISNULL(FORMAT(CUR_VALUE, N'N0', N'en-US'), N'無資料')
+        FROM  dbo.ETL_RUN_DETAIL
+        WHERE RUN_ID = @RunId AND ITEM_TYPE = 'CHECK' AND ITEM_GROUP = 'MONTH_CNT'
         ORDER BY SORT_NO
         FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 1, N'');
 
     SET @Html = dbo.fn_ETL_ResultHtml(@RunId, 'MONTH_CNT',
                     N'H360 月檔檢核　資料月份 ' + @CUT_MONTH + N'（上月 = ' + @PrevMonth + N'，取自歷史檢核結果）',
                     N'檢核項目|來源表', N'本月筆數', N'上月筆數')
-              + CASE WHEN EXISTS (SELECT 1 FROM dbo.ETL_CHECK_RESULT
-                                  WHERE RUN_ID = @RunId AND CHECK_GROUP = 'MONTH_CNT' AND PRE_VALUE IS NULL)
-                     THEN N'<p style="font-size:12px;color:#888888;">上月筆數空白：ETL_CHECK_RESULT 還沒有上個月的成功紀錄'
+              + CASE WHEN EXISTS (SELECT 1 FROM dbo.ETL_RUN_DETAIL
+                                  WHERE RUN_ID = @RunId AND ITEM_TYPE = 'CHECK' AND ITEM_GROUP = 'MONTH_CNT' AND PRE_VALUE IS NULL)
+                     THEN N'<p style="font-size:12px;color:#888888;">上月筆數空白：Log 裡還沒有上個月的成功紀錄'
                         + N'（首次上線屬正常；也可用 @RunDate 補跑上個月建立基準）。</p>'
                      ELSE N'' END;
 

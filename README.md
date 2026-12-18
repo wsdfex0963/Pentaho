@@ -3,51 +3,56 @@
 ## 摘要
 
 3 支 Pentaho 排程（B360_S360 日檔檢核、H360 客群統計檢核、H360 月檔檢核）改成 **1 支共用執行器 `usp_ETL_Run` + 每支 Job 1 支 SP**，由 SQL Agent 排程。
-日期規則集中在 `ETL_DATE_PARAM`，補跑只要填手動值（有效日到期自動失效）。
-每次執行的日期參數、步驟、檢核結果、信件內容都寫進 Log 表，隨時可以重跑、追溯、比趨勢。
-計算結果先寫暫存表／結果表，檢核過了才在一個交易內更新正式表，失敗不會留下半套資料。
+共用表只有 **4 張：設定 2 張、Log 2 張**。日期規則集中在 `ETL_DATE_PARAM`，補跑只要填手動值（有效日到期自動失效）。
+每次執行的日期參數、步驟、檢核結果都寫進 `ETL_RUN_DETAIL`，用 `RUN_ID` 一個查詢就看得到全部。
+計算結果先寫暫存表，檢核過了才在一個交易內更新正式表，失敗不會留下半套資料。
 
 ---
 
 ## 1. 架構
 
 ```mermaid
-flowchart LR
-    A[SQL Agent 排程<br/>ETL_B360_S360_D<br/>ETL_H360_CUSTGROUP_KPI<br/>ETL_H360_MONTH_CHECK] -->|EXEC usp_ETL_Run @JobCode| R
-
-    subgraph H360_WORK
-        R[usp_ETL_Run<br/>共用執行器] --> P[usp_ETL_ResolveDateParam<br/>推算日期參數]
-        P -. 讀 .-> DP[(ETL_DATE_PARAM<br/>日期規則 / 手動值)]
-        P -- 寫 --> RP[(ETL_RUN_PARAM<br/>當次參數)]
-        R --> J[usp_JOB_xxx<br/>各 Job 的 SP]
-        J -- 寫 --> STG[(STG_H360_SUMMARY<br/>暫存)]
-        STG -- 檢核 OK 才更新 --> T[(H360_SUMMARY / DM<br/>正式表)]
-        J -- 寫 --> CR[(ETL_CHECK_RESULT<br/>檢核明細)]
-        R -- 寫 --> RL[(ETL_RUN_LOG / ETL_RUN_STEP_LOG<br/>摘要 / 步驟 / 錯誤 / 信件)]
-        R --> M[usp_ETL_SendMail]
-        C[(ETL_JOB_CONFIG<br/>收件人 / 門檻 / 啟用)] -. 讀 .-> R
+flowchart TB
+    AG[SQL Agent 排程] --> RUN
+    CFG[(設定表<br/>ETL_JOB_CONFIG<br/>ETL_DATE_PARAM)] -. 讀 .-> RUN
+    subgraph RUN[usp_ETL_Run 共用執行器]
+        direction LR
+        S1[① 推算日期參數] --> S2[② 執行 Job SP<br/>暫存表 → 檢核 → 正式表] --> S3[③ 寄信<br/>成功 / 警示 / 失敗]
     end
-
-    M -->|sp_send_dbmail| MAIL[Success / Warning / Error 通知信]
+    RUN --> TGT[(正式表<br/>H360_SUMMARY / DM)]
+    RUN -. 每一步都記錄 .-> LOG[(Log 表<br/>ETL_RUN_LOG<br/>ETL_RUN_DETAIL)]
 ```
+
+| 分類 | 表 | 一筆代表 | 放什麼 |
+|---|---|---|---|
+| 設定 | `ETL_JOB_CONFIG` | 一支 Job | 對應 SP、收件人、成功/失敗是否寄信、變動% 門檻、Log 保留天數、啟用 |
+| 設定 | `ETL_DATE_PARAM` | 一個日期參數 | 規則代碼、固定值、手動值與有效日 |
+| Log | `ETL_RUN_LOG` | 一次執行 | 狀態、耗時、重點摘要、錯誤（訊息/行號/SP）、信件主旨與 HTML、寄信狀態 |
+| Log | `ETL_RUN_DETAIL` | 一次執行的一筆明細 | `ITEM_TYPE` 分三種：`PARAM` 當次日期參數、`STEP` 執行步驟、`CHECK` 檢核結果 |
 
 `usp_ETL_Run` 每次做的事（每支 Job 都一樣）：
 
 ```
 建 RUN_ID → 上鎖(同一支 Job 不會同時跑兩次) → 清超過 KEEP_DAYS 的舊 Log
-→ 推算日期參數 → 執行 Job SP → 判斷 SUCCESS / WARN → 解鎖 → 寄信
+→ ① 推算日期參數 → ② 執行 Job SP → 判斷 SUCCESS / WARN → 解鎖 → ③ 寄信
    └ 任何一步出錯 → 交易回滾 → 記錯誤(第幾步、錯誤訊息) → 寄 Error 信 → 讓 Agent 顯示失敗
 ```
 
-### 為什麼這樣拆
+### 為什麼這樣設計
 
 | 想解決的事 | 做法 |
 |---|---|
 | 日期邏輯散在每支 SQL、補跑要改程式 | 規則代碼集中在 `ETL_DATE_PARAM`；補跑填 `MANUAL_VALUE` + `MANUAL_VALID_UNTIL` |
 | 重跑會重複寫入／跑一半失敗留下半套 | 先寫暫存表 → 檢核 → 一個交易內「依日期刪除再寫入」正式表 |
-| 只能從信件看結果，事後追不到 | 參數、步驟、檢核明細、信件 HTML 全部寫表，`RUN_ID` 串起來 |
+| 只能從信件看結果，事後追不到 | 參數、步驟、檢核明細寫 `ETL_RUN_DETAIL`，摘要與信件 HTML 寫 `ETL_RUN_LOG`，用 `RUN_ID` 串起來 |
 | 每支 Job 都要自己寫寄信、錯誤處理 | 執行器共用，新增 Job 只要寫「計算 + 寫檢核結果」的 SP |
 | Pentaho 排程另外維護 | 改 SQL Agent，和 DB 放一起 |
+
+### 表為什麼這樣合併
+
+- **參數、步驟、檢核結果合成一張 `ETL_RUN_DETAIL`**：三者都是「一次執行的明細」，用 `ITEM_TYPE` 區分。查一次執行只要 `SELECT * FROM ETL_RUN_DETAIL WHERE RUN_ID = n`。
+- **H360 暫存表用 `#STG`（SP 內的暫存資料表），不建實體表**：只有這支 Job 用到，檢核不過的原因都是「算不出資料」，留實體表也沒東西可查。每次算出來的完整數字仍留在 `ETL_RUN_LOG.MAIL_BODY_HTML`。
+- **兩張設定表不合併**：粒度不同（一支 Job 一筆 vs 一個參數一筆）。硬合併的話，收件人等設定會在每個參數列重複，改一次要改好幾筆，容易改漏。
 
 ---
 
@@ -61,7 +66,7 @@ flowchart LR
     S[S360.dbo.S360_D_本期 / 前期] --> K1[S360 關鍵指標分組計數]
     B[B360_archive.dbo.B360_D_本期 / 前期] --> K2[B360 關鍵指標分組計數]
     P1 --> K1 & K2
-    K1 --> CR[(ETL_CHECK_RESULT<br/>S360_KPI / B360_KPI / DAILY_CNT)]
+    K1 --> CR[(ETL_RUN_DETAIL<br/>檢核結果<br/>S360_KPI / B360_KPI / DAILY_CNT)]
     K2 --> CR
     CR --> MAIL[通知信]
 ```
@@ -81,9 +86,9 @@ flowchart LR
     DM --> DAY
     A16[A16_DW_BASE_EX_ACU / A15 / ASV01] --> MON[月統計]
     DSMM[HDS.H360_DSM_各月] --> MON
-    DAY & MON --> STG[(STG_H360_SUMMARY<br/>暫存)]
+    DAY & MON --> STG["#STG 暫存表"]
     STG -->|檢核 OK，一個交易| HS[(H360_SUMMARY)]
-    STG --> CR[(ETL_CHECK_RESULT<br/>KPI_DAY_VS_MONTHEND<br/>KPI_CONSISTENCY)]
+    STG --> CR[(ETL_RUN_DETAIL<br/>檢核結果<br/>KPI_DAY_VS_MONTHEND<br/>KPI_CONSISTENCY)]
 ```
 
 - `DM` 每次只刪除再寫入「當次的兩個日期」，其他日期的歷史保留。
@@ -98,8 +103,8 @@ flowchart LR
     S[S360_M_上月] --> C
     L[L360_archive.MTB01_His<br/>資料日期 = 上月] --> C
     T[T360_archive.SITC360_上月] --> C
-    C --> CR[(ETL_CHECK_RESULT<br/>MONTH_CNT)]
-    H[(ETL_CHECK_RESULT 歷史<br/>上個月的結果)] -->|前期值| CR
+    C --> CR[(ETL_RUN_DETAIL<br/>檢核結果<br/>MONTH_CNT)]
+    H[(ETL_RUN_DETAIL 歷史<br/>上個月的結果)] -->|前期值| CR
 ```
 
 - 上月筆數直接拿 Log 歷史，不用重掃上個月的大表；第一次跑沒有歷史，前期顯示空白。
@@ -111,7 +116,7 @@ flowchart LR
 ```
 sql/
 ├─ 00_common/
-│  ├─ 01_tables.sql          控制表、Log 表、檢核結果表、暫存表、vw_ETL_LAST_RUN
+│  ├─ 01_tables.sql          設定表 2 張、Log 表 2 張、vw_ETL_LAST_RUN
 │  ├─ 02_functions.sql       fn_ETL_Param / fn_ETL_PickBizDay / fn_ETL_ResultHtml
 │  ├─ 03_procs.sql           usp_ETL_Run / ResolveDateParam / EvalCheck / SendMail / StepLog
 │  └─ 04_seed_config.sql     3 支 Job 的設定與日期參數（★ 先改收件人、Mail 設定檔）
@@ -124,15 +129,15 @@ sql/
    └─ parallel_compare.sql      新舊並行比對
 ```
 
-| 表 | 一筆代表 | 用途 |
-|---|---|---|
-| `ETL_JOB_CONFIG` | 一支 Job | 對應 SP、收件人、成功/失敗是否寄信、變動% 門檻、Log 保留天數、啟用 |
-| `ETL_DATE_PARAM` | 一支 Job 的一個日期參數 | 規則代碼、固定值、手動值與有效日 |
-| `ETL_RUN_LOG` | 一次執行 | 狀態、耗時、重點摘要、錯誤（訊息/行號/SP）、信件主旨與 HTML、寄信狀態 |
-| `ETL_RUN_STEP_LOG` | 一次執行的一個步驟 | 每步開始/結束、筆數、失敗在哪一步 |
-| `ETL_RUN_PARAM` | 一次執行的一個參數 | 當次實際用的值，來源 AUTO / MANUAL / DERIVED |
-| `ETL_CHECK_RESULT` | 一個檢核項目 | 本期值、前期值、差額、變動%（計算欄）、INFO / WARN |
-| `STG_H360_SUMMARY` | 一次執行的一期統計 | H360_SUMMARY 的暫存，保留可追溯 |
+### `ETL_RUN_DETAIL` 欄位怎麼看
+
+| ITEM_TYPE | ITEM_NAME | 值放在哪 | STATUS |
+|---|---|---|---|
+| `PARAM` 日期參數 | 參數名 | `ITEM_VALUE`；`MSG` = 規則代碼｜說明 | `AUTO` 自動推算 / `MANUAL` 手動指定 / `DERIVED` 執行中找到的來源表 |
+| `STEP` 執行步驟 | 步驟名 | `CUR_VALUE` = 處理筆數；`START_TIME`、`END_TIME`、`DURATION_SEC` | `RUNNING` / `OK` / `FAIL` |
+| `CHECK` 檢核結果 | 第 1 個維度（`DIM2`～`DIM5` 放其他維度） | `CUR_VALUE` 本期、`PRE_VALUE` 前期；`DIFF_VALUE`、`DIFF_PCT` 自動算 | `INFO` / `WARN` |
+
+`ITEM_GROUP`：`CHECK` 放檢核群組（例如 `S360_KPI`、`MONTH_CNT`），`PARAM`、`STEP` 固定和 `ITEM_TYPE` 相同。
 
 ### 日期規則代碼
 
@@ -199,12 +204,15 @@ UPDATE H360_WORK.dbo.ETL_DATE_PARAM
 SET    MANUAL_VALUE = '20261210', MANUAL_VALID_UNTIL = CAST(GETDATE() AS date)
 WHERE  JOB_CODE = 'B360_S360_D' AND PARAM_NAME = 'CUR_DATE';
 
+-- 某一次執行的全部明細（參數 / 步驟 / 檢核）
+SELECT * FROM H360_WORK.dbo.ETL_RUN_DETAIL WHERE RUN_ID = 123;
+
 -- 預覽 / 重寄某次的信
 EXEC H360_WORK.dbo.usp_ETL_SendMail @RunId = 123, @Preview = 1;
 EXEC H360_WORK.dbo.usp_ETL_SendMail @RunId = 123;
 ```
 
-**失敗時怎麼看**：信件主旨 `[Error]` → 內文有 RUN_ID、失敗步驟、錯誤訊息；或查 `ETL_RUN_LOG.ERROR_MSG`、`ETL_RUN_STEP_LOG` 中 `STATUS = 'FAIL'` 的那一步。Agent 的 Job 歷程也會顯示 `RUN_ID=n：錯誤原因`。
+**失敗時怎麼看**：信件主旨 `[Error]` → 內文有 RUN_ID、失敗步驟、錯誤訊息；或查 `ETL_RUN_LOG.ERROR_MSG`、`ETL_RUN_DETAIL` 中 `ITEM_TYPE = 'STEP' AND STATUS = 'FAIL'` 的那一步。Agent 的 Job 歷程也會顯示 `RUN_ID=n：錯誤原因`。
 
 常見錯誤訊息都寫成白話，例如：
 
@@ -220,7 +228,7 @@ EXEC H360_WORK.dbo.usp_ETL_SendMail @RunId = 123;
 
 | 項目 | 原本 | 現在 | 原因 |
 |---|---|---|---|
-| 「UPDATE 抽出寫進暫存表」 | 原 SQL 沒有 UPDATE，是直接 DELETE/INSERT 或 TRUNCATE 正式表 | 計算結果先寫 `STG_H360_SUMMARY`／`ETL_CHECK_RESULT`，檢核過了才在一個交易內更新 `H360_SUMMARY`、`DM` | 失敗不留半套資料；暫存保留可追溯 |
+| 「UPDATE 抽出寫進暫存表」 | 原 SQL 沒有 UPDATE，是直接 DELETE/INSERT 或 TRUNCATE 正式表 | 計算結果先寫暫存表 `#STG`，檢核過了才在一個交易內更新 `H360_SUMMARY`、`DM`；檢核數字另存 `ETL_RUN_DETAIL` | 失敗不留半套資料；每次的數字可追溯 |
 | B360 關鍵指標日期 | 自己推一次日期，只看 `B360_D_` 是否存在 | 和 S360 共用 `CUR_DATE`／`PRE_DATE`，要求 `S360_D_`、`B360_D_` 都存在 | 兩邊比同一天才有意義；日期規則只寫一次 |
 | S360「與上月差異」 | 前期 ÷ 本期 的比值 | 差額 = 本期 − 前期，另加 變動% | 和 B360 口徑一致、好讀 |
 | 分組比對 | 只列本期有的組合 | 本期、前期任一邊有就列（本期消失會顯示 0 並標 WARN） | 本期整組不見才是最需要被看到的問題 |

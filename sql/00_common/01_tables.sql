@@ -1,5 +1,8 @@
 ﻿/* =====================================================================
-   01_tables.sql  共用控制表 / Log 表 / 檢核結果表 / Stage 表
+   01_tables.sql  共用表（設定 2 張 + Log 2 張）
+   ---------------------------------------------------------------------
+   設定：ETL_JOB_CONFIG（一支 Job 一筆）、ETL_DATE_PARAM（一個日期參數一筆）
+   Log ：ETL_RUN_LOG（一次執行一筆）、ETL_RUN_DETAIL（一次執行的參數 / 步驟 / 檢核明細）
    ---------------------------------------------------------------------
    放置資料庫：H360_WORK（要換 DB 只改下面 USE 這一行）
    可重複執行：每張表都是「不存在才建立」，不會清掉既有資料
@@ -29,7 +32,7 @@ CREATE TABLE dbo.ETL_JOB_CONFIG
     MAIL_ON_SUCCESS bit            NOT NULL CONSTRAINT DF_ETL_JOB_CONFIG_MOS DEFAULT (1),
     MAIL_ON_FAIL    bit            NOT NULL CONSTRAINT DF_ETL_JOB_CONFIG_MOF DEFAULT (1),
     WARN_DIFF_PCT   decimal(9,2)   NULL,                  -- 本期 vs 前期 變動%(絕對值) >= 此值就標 WARN；NULL = 不判斷
-    KEEP_DAYS       int            NOT NULL CONSTRAINT DF_ETL_JOB_CONFIG_KEEP DEFAULT (400),  -- Log/結果保留天數
+    KEEP_DAYS       int            NOT NULL CONSTRAINT DF_ETL_JOB_CONFIG_KEEP DEFAULT (400),  -- Log 保留天數
     IS_ENABLED      bit            NOT NULL CONSTRAINT DF_ETL_JOB_CONFIG_EN DEFAULT (1),
     REMARK          nvarchar(400)  NULL,
     UPDATED_BY      sysname        NOT NULL CONSTRAINT DF_ETL_JOB_CONFIG_UB DEFAULT (SUSER_SNAME()),
@@ -57,6 +60,7 @@ CREATE TABLE dbo.ETL_DATE_PARAM
     UPDATED_BY         sysname       NOT NULL CONSTRAINT DF_ETL_DATE_PARAM_UB DEFAULT (SUSER_SNAME()),
     UPDATED_AT         datetime2(0)  NOT NULL CONSTRAINT DF_ETL_DATE_PARAM_UA DEFAULT (SYSDATETIME()),
     CONSTRAINT PK_ETL_DATE_PARAM PRIMARY KEY (JOB_CODE, PARAM_NAME),
+    CONSTRAINT UQ_ETL_DATE_PARAM_SORT UNIQUE (JOB_CODE, SORT_NO),   -- 同一支 Job 的排序不可重複
     CONSTRAINT CK_ETL_DATE_PARAM_MANUAL CHECK (MANUAL_VALUE IS NULL OR MANUAL_VALID_UNTIL IS NOT NULL)
 );
 GO
@@ -76,7 +80,7 @@ CREATE TABLE dbo.ETL_RUN_LOG
     END_TIME        datetime2(0)   NULL,
     DURATION_SEC    AS (DATEDIFF(SECOND, START_TIME, END_TIME)),
     SUMMARY_MSG     nvarchar(2000) NULL,                  -- 重點摘要（各 Job 自己寫）
-    WARN_CNT        int            NULL,                  -- 檢核結果中 WARN 的筆數
+    WARN_CNT        int            NULL,                  -- ETL_RUN_DETAIL 中 CHECK = WARN 的筆數
     ERROR_NUMBER    int            NULL,
     ERROR_LINE      int            NULL,
     ERROR_PROC      nvarchar(128)  NULL,
@@ -94,106 +98,50 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_ETL_RUN_LOG_JOB' AND 
 GO
 
 /* ---------------------------------------------------------------------
-   4. ETL_RUN_STEP_LOG  步驟 Log（哪一步、幾筆、花多久、失敗在哪）
+   4. ETL_RUN_DETAIL  執行明細（每次執行的「參數 / 步驟 / 檢核結果」都在這張）
+      用 ITEM_TYPE 區分，查某一次執行：SELECT * FROM ETL_RUN_DETAIL WHERE RUN_ID = n
+      PARAM：ITEM_NAME 參數名、ITEM_VALUE 參數值、STATUS = AUTO / MANUAL / DERIVED
+      STEP ：ITEM_NAME 步驟名、CUR_VALUE 處理筆數、STATUS = RUNNING / OK / FAIL
+      CHECK：ITEM_NAME + DIM2~DIM5 維度、CUR_VALUE / PRE_VALUE 本期 / 前期、STATUS = INFO / WARN
+      CHECK 的差額、變動% 由計算欄自動算，所有 Job 口徑一致
    --------------------------------------------------------------------- */
-IF OBJECT_ID(N'dbo.ETL_RUN_STEP_LOG', N'U') IS NULL
-CREATE TABLE dbo.ETL_RUN_STEP_LOG
+IF OBJECT_ID(N'dbo.ETL_RUN_DETAIL', N'U') IS NULL
+CREATE TABLE dbo.ETL_RUN_DETAIL
 (
     RUN_ID          bigint         NOT NULL,
-    STEP_NO         int            NOT NULL,
-    STEP_NAME       nvarchar(100)  NOT NULL,
-    STATUS          varchar(10)    NOT NULL,              -- RUNNING / OK / FAIL
-    START_TIME      datetime2(0)   NOT NULL,
-    END_TIME        datetime2(0)   NULL,
-    DURATION_SEC    AS (DATEDIFF(SECOND, START_TIME, END_TIME)),
-    ROW_CNT         bigint         NULL,
-    MSG             nvarchar(2000) NULL,
-    CONSTRAINT PK_ETL_RUN_STEP_LOG PRIMARY KEY (RUN_ID, STEP_NO)
-);
-GO
-
-/* ---------------------------------------------------------------------
-   5. ETL_RUN_PARAM  執行當下的日期參數 / 實際使用的來源表（資料血緣）
-   --------------------------------------------------------------------- */
-IF OBJECT_ID(N'dbo.ETL_RUN_PARAM', N'U') IS NULL
-CREATE TABLE dbo.ETL_RUN_PARAM
-(
-    RUN_ID          bigint         NOT NULL,
-    PARAM_NAME      varchar(50)    NOT NULL,
-    SORT_NO         int            NOT NULL CONSTRAINT DF_ETL_RUN_PARAM_SORT DEFAULT (900),
-    PARAM_VALUE     nvarchar(200)  NULL,
-    VALUE_SOURCE    varchar(10)    NOT NULL,              -- AUTO（規則推算）/ MANUAL（手動指定）/ DERIVED（Job 執行中找到的來源表）
-    PARAM_RULE      varchar(50)    NULL,
-    DESCRIPTION     nvarchar(200)  NULL,
-    CREATED_AT      datetime2(0)   NOT NULL CONSTRAINT DF_ETL_RUN_PARAM_CA DEFAULT (SYSDATETIME()),
-    CONSTRAINT PK_ETL_RUN_PARAM PRIMARY KEY (RUN_ID, PARAM_NAME)
-);
-GO
-
-/* ---------------------------------------------------------------------
-   6. ETL_CHECK_RESULT  檢核結果（所有 Job 共用，長表格式）
-      - DIM1~DIM5：分組維度（例如 客戶身分、交易狀態…）
-      - CUR / PRE：本期 / 前期數值；差額與變動% 由計算欄自動算，口徑一致
-   --------------------------------------------------------------------- */
-IF OBJECT_ID(N'dbo.ETL_CHECK_RESULT', N'U') IS NULL
-CREATE TABLE dbo.ETL_CHECK_RESULT
-(
-    RUN_ID          bigint         NOT NULL,
-    JOB_CODE        varchar(50)    NOT NULL,
-    CHECK_GROUP     varchar(50)    NOT NULL,              -- 檢核群組，例如 S360_KPI / DAILY_CNT / MONTH_CNT
-    SORT_NO         int            NOT NULL,
-    DATA_DATE       varchar(8)     NULL,                  -- 本期資料日（YYYYMMDD 或 YYYYMM）
-    PRE_DATA_DATE   varchar(8)     NULL,                  -- 前期資料日
-    DIM1            nvarchar(100)  NULL,
-    DIM2            nvarchar(100)  NULL,
+    ITEM_TYPE       varchar(10)    NOT NULL,              -- PARAM / STEP / CHECK
+    ITEM_GROUP      varchar(50)    NOT NULL,              -- PARAM、STEP：同 ITEM_TYPE；CHECK：檢核群組（S360_KPI / MONTH_CNT…）
+    SORT_NO         int            NOT NULL,              -- PARAM：排序；STEP：步驟編號；CHECK：排序
+    ITEM_NAME       nvarchar(100)  NULL,                  -- PARAM：參數名；STEP：步驟名；CHECK：第 1 個維度
+    DIM2            nvarchar(100)  NULL,                  -- CHECK：第 2~5 個維度（例如 交易狀態、有效戶…）
     DIM3            nvarchar(100)  NULL,
     DIM4            nvarchar(100)  NULL,
     DIM5            nvarchar(100)  NULL,
-    CUR_VALUE       bigint         NULL,
-    PRE_VALUE       bigint         NULL,
+    ITEM_VALUE      nvarchar(200)  NULL,                  -- PARAM：參數值（日期 / 表名）
+    DATA_DATE       varchar(8)     NULL,                  -- CHECK：本期資料日（YYYYMMDD 或 YYYYMM）
+    PRE_DATA_DATE   varchar(8)     NULL,                  -- CHECK：前期資料日
+    CUR_VALUE       bigint         NULL,                  -- CHECK：本期值；STEP：處理筆數
+    PRE_VALUE       bigint         NULL,                  -- CHECK：前期值
     DIFF_VALUE      AS (CUR_VALUE - PRE_VALUE),
     DIFF_PCT        AS (CASE WHEN PRE_VALUE <> 0
                              THEN CONVERT(decimal(19,2), (CUR_VALUE - PRE_VALUE) * 100.0 / PRE_VALUE) END),
-    CHECK_STATUS    varchar(10)    NOT NULL CONSTRAINT DF_ETL_CHECK_RESULT_CS DEFAULT ('INFO'),  -- INFO / WARN
-    CHECK_MSG       nvarchar(400)  NULL,
-    CREATED_AT      datetime2(0)   NOT NULL CONSTRAINT DF_ETL_CHECK_RESULT_CA DEFAULT (SYSDATETIME()),
-    CONSTRAINT PK_ETL_CHECK_RESULT PRIMARY KEY (RUN_ID, CHECK_GROUP, SORT_NO)
+    STATUS          varchar(10)    NOT NULL,
+    MSG             nvarchar(2000) NULL,                  -- PARAM：規則與說明；STEP：訊息；CHECK：檢核說明
+    START_TIME      datetime2(0)   NULL,                  -- STEP
+    END_TIME        datetime2(0)   NULL,                  -- STEP
+    DURATION_SEC    AS (DATEDIFF(SECOND, START_TIME, END_TIME)),
+    CREATED_AT      datetime2(0)   NOT NULL CONSTRAINT DF_ETL_RUN_DETAIL_CA DEFAULT (SYSDATETIME()),
+    CONSTRAINT PK_ETL_RUN_DETAIL PRIMARY KEY (RUN_ID, ITEM_TYPE, ITEM_GROUP, SORT_NO),
+    CONSTRAINT CK_ETL_RUN_DETAIL_TYPE CHECK (ITEM_TYPE IN ('PARAM', 'STEP', 'CHECK'))
 );
 GO
-IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_ETL_CHECK_RESULT_TREND' AND object_id = OBJECT_ID(N'dbo.ETL_CHECK_RESULT'))
-    CREATE INDEX IX_ETL_CHECK_RESULT_TREND ON dbo.ETL_CHECK_RESULT (JOB_CODE, CHECK_GROUP, DATA_DATE) INCLUDE (DIM1, CUR_VALUE);
+-- 趨勢查詢用：同一個檢核項目歷次的數字（例如月檔檢核取上個月的筆數）
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_ETL_RUN_DETAIL_TREND' AND object_id = OBJECT_ID(N'dbo.ETL_RUN_DETAIL'))
+    CREATE INDEX IX_ETL_RUN_DETAIL_TREND ON dbo.ETL_RUN_DETAIL (ITEM_GROUP, ITEM_NAME, DATA_DATE) INCLUDE (CUR_VALUE, STATUS);
 GO
 
 /* ---------------------------------------------------------------------
-   7. STG_H360_SUMMARY  H360 客群統計暫存表
-      先把這次算好的結果寫進來 → 檢核 OK → 一個交易內更新正式表 H360_SUMMARY
-      依 RUN_ID 留存，可追溯「某次執行算出來的數字」
-   --------------------------------------------------------------------- */
-IF OBJECT_ID(N'dbo.STG_H360_SUMMARY', N'U') IS NULL
-CREATE TABLE dbo.STG_H360_SUMMARY
-(
-    RUN_ID                   bigint   NOT NULL,
-    YYYYMM                   char(8)  NOT NULL,           -- 6 碼 = 月資料；8 碼 = 日資料（同 H360_SUMMARY）
-    [銀證自然人共同戶]       int      NULL,
-    [總人數]                 int      NULL,
-    [純銀行客戶人數]         int      NULL,
-    [純證券客戶人數]         int      NULL,
-    [銀證共同戶_數位戶_大戶投] int    NULL,
-    [H360數位客戶]           int      NULL,
-    [純銀行網銀會員]         int      NULL,
-    [純證券電子戶]           int      NULL,
-    [銀證共同戶同意筆數]     int      NULL,
-    [共同戶大戶]             int      NULL,
-    [共同戶大戶投]           int      NULL,
-    [共同戶大戶or大戶投]     int      NULL,
-    [同意數]                 int      NULL,
-    CREATED_AT               datetime2(0) NOT NULL CONSTRAINT DF_STG_H360_SUMMARY_CA DEFAULT (SYSDATETIME()),
-    CONSTRAINT PK_STG_H360_SUMMARY PRIMARY KEY (RUN_ID, YYYYMM)
-);
-GO
-
-/* ---------------------------------------------------------------------
-   8. 既有正式表（原 Pentaho 流程已在用）：不存在才建立，欄位與原本相同
+   5. 既有正式表（原 Pentaho 流程已在用）：不存在才建立，欄位與原本相同
    --------------------------------------------------------------------- */
 IF OBJECT_ID(N'dbo.H360_SUMMARY', N'U') IS NULL
 CREATE TABLE dbo.H360_SUMMARY
@@ -229,7 +177,7 @@ CREATE TABLE dbo.DM
 GO
 
 /* ---------------------------------------------------------------------
-   9. vw_ETL_LAST_RUN  每支 Job 最近一次執行狀況（每天看這個就好）
+   6. vw_ETL_LAST_RUN  每支 Job 最近一次執行狀況（每天看這個就好）
    --------------------------------------------------------------------- */
 CREATE OR ALTER VIEW dbo.vw_ETL_LAST_RUN
 AS
@@ -257,3 +205,9 @@ OUTER APPLY
     ORDER BY l.RUN_ID DESC
 ) r;
 GO
+
+/* ---------------------------------------------------------------------
+   若曾部署過第一版（有 ETL_RUN_STEP_LOG / ETL_RUN_PARAM / ETL_CHECK_RESULT / STG_H360_SUMMARY），
+   這 4 張已併入 ETL_RUN_DETAIL 或改成 #暫存表，確認不需要舊紀錄後可手動刪除：
+   DROP TABLE IF EXISTS dbo.ETL_RUN_STEP_LOG, dbo.ETL_RUN_PARAM, dbo.ETL_CHECK_RESULT, dbo.STG_H360_SUMMARY;
+   --------------------------------------------------------------------- */

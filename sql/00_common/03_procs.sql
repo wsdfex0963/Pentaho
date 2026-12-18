@@ -2,8 +2,8 @@
    03_procs.sql  共用 SP（所有 Job 共用，一般不需要改）
    ---------------------------------------------------------------------
    usp_ETL_Run               ★ 唯一入口：SQL Agent / 手動重跑都呼叫它
-   usp_ETL_ResolveDateParam  依 ETL_DATE_PARAM 推算日期參數 → ETL_RUN_PARAM
-   usp_ETL_StepLog           記步驟 Log
+   usp_ETL_ResolveDateParam  依 ETL_DATE_PARAM 推算日期參數 → ETL_RUN_DETAIL（PARAM）
+   usp_ETL_StepLog           記步驟 Log → ETL_RUN_DETAIL（STEP）
    usp_ETL_EvalCheck         共用檢核規則（本期 0 筆、變動% 超過門檻 → WARN）
    usp_ETL_SendMail          寄成功 / 警示 / 失敗信（也可預覽、重寄）
    ===================================================================== */
@@ -29,16 +29,17 @@ BEGIN
     SET NOCOUNT ON;
 
     IF @Action = 'START'
-        INSERT INTO dbo.ETL_RUN_STEP_LOG (RUN_ID, STEP_NO, STEP_NAME, STATUS, START_TIME)
-        VALUES (@RunId, @StepNo, ISNULL(@StepName, N'Step ' + CAST(@StepNo AS nvarchar(10))), 'RUNNING', SYSDATETIME());
+        INSERT INTO dbo.ETL_RUN_DETAIL (RUN_ID, ITEM_TYPE, ITEM_GROUP, SORT_NO, ITEM_NAME, STATUS, START_TIME)
+        VALUES (@RunId, 'STEP', 'STEP', @StepNo, ISNULL(@StepName, N'Step ' + CAST(@StepNo AS nvarchar(10))), 'RUNNING', SYSDATETIME());
     ELSE
-        UPDATE dbo.ETL_RUN_STEP_LOG
-           SET STATUS   = 'OK',
-               END_TIME = SYSDATETIME(),
-               ROW_CNT  = @RowCnt,
-               MSG      = @Msg
-         WHERE RUN_ID  = @RunId
-           AND STEP_NO = @StepNo;
+        UPDATE dbo.ETL_RUN_DETAIL
+           SET STATUS    = 'OK',
+               END_TIME  = SYSDATETIME(),
+               CUR_VALUE = @RowCnt,
+               MSG       = @Msg
+         WHERE RUN_ID    = @RunId
+           AND ITEM_TYPE = 'STEP'
+           AND SORT_NO   = @StepNo;
 END;
 GO
 
@@ -88,7 +89,7 @@ BEGIN
             @Value nvarchar(200), @Source varchar(10), @Missing nvarchar(2000) = N'', @Msg nvarchar(2000);
 
     -- 可重複呼叫：先清掉本次 RUN 已推算的參數
-    DELETE FROM dbo.ETL_RUN_PARAM WHERE RUN_ID = @RunId AND VALUE_SOURCE IN ('AUTO', 'MANUAL');
+    DELETE FROM dbo.ETL_RUN_DETAIL WHERE RUN_ID = @RunId AND ITEM_TYPE = 'PARAM' AND STATUS IN ('AUTO', 'MANUAL');
 
     IF NOT EXISTS (SELECT 1 FROM dbo.ETL_DATE_PARAM WHERE JOB_CODE = @JobCode)
         RETURN;   -- 這支 Job 不需要日期參數
@@ -140,8 +141,8 @@ BEGIN
             THROW 50010, @Msg, 1;
         END;
 
-        INSERT INTO dbo.ETL_RUN_PARAM (RUN_ID, PARAM_NAME, SORT_NO, PARAM_VALUE, VALUE_SOURCE, PARAM_RULE, DESCRIPTION)
-        VALUES (@RunId, @Name, @Sort, @Value, @Source, @Rule, @Desc);
+        INSERT INTO dbo.ETL_RUN_DETAIL (RUN_ID, ITEM_TYPE, ITEM_GROUP, SORT_NO, ITEM_NAME, ITEM_VALUE, STATUS, MSG)
+        VALUES (@RunId, 'PARAM', 'PARAM', @Sort, @Name, @Value, @Source, @Rule + ISNULL(N'｜' + @Desc, N''));
 
         IF @Value IS NULL AND @Required = 1
             SET @Missing = @Missing + N'、' + @Name + N'（' + @Rule + N'）';
@@ -162,7 +163,7 @@ END;
 GO
 
 /* ---------------------------------------------------------------------
-   usp_ETL_EvalCheck  共用檢核規則（各 Job 寫完 ETL_CHECK_RESULT 後呼叫）
+   usp_ETL_EvalCheck  共用檢核規則（各 Job 寫完檢核結果後呼叫）
    規則 1：本期 0 筆、前期有資料            → WARN
    規則 2：|變動%| >= ETL_JOB_CONFIG.WARN_DIFF_PCT → WARN（NULL 表示不判斷）
    --------------------------------------------------------------------- */
@@ -178,20 +179,22 @@ BEGIN
     JOIN   dbo.ETL_JOB_CONFIG c ON c.JOB_CODE = r.JOB_CODE
     WHERE  r.RUN_ID = @RunId;
 
-    UPDATE dbo.ETL_CHECK_RESULT
-       SET CHECK_STATUS = 'WARN',
-           CHECK_MSG    = ISNULL(CHECK_MSG + N'；', N'') + N'本期為 0'
-     WHERE RUN_ID = @RunId
-       AND CHECK_STATUS = 'INFO'
+    UPDATE dbo.ETL_RUN_DETAIL
+       SET STATUS = 'WARN',
+           MSG    = ISNULL(MSG + N'；', N'') + N'本期為 0'
+     WHERE RUN_ID    = @RunId
+       AND ITEM_TYPE = 'CHECK'
+       AND STATUS    = 'INFO'
        AND CUR_VALUE = 0
        AND PRE_VALUE > 0;
 
     IF @WarnPct IS NOT NULL
-        UPDATE dbo.ETL_CHECK_RESULT
-           SET CHECK_STATUS = 'WARN',
-               CHECK_MSG    = ISNULL(CHECK_MSG + N'；', N'') + N'變動超過 ' + FORMAT(@WarnPct, N'0.##', N'en-US') + N'%'
-         WHERE RUN_ID = @RunId
-           AND CHECK_STATUS = 'INFO'
+        UPDATE dbo.ETL_RUN_DETAIL
+           SET STATUS = 'WARN',
+               MSG    = ISNULL(MSG + N'；', N'') + N'變動超過 ' + FORMAT(@WarnPct, N'0.##', N'en-US') + N'%'
+         WHERE RUN_ID    = @RunId
+           AND ITEM_TYPE = 'CHECK'
+           AND STATUS    = 'INFO'
            AND ABS(DIFF_PCT) >= @WarnPct;
 END;
 GO
@@ -271,9 +274,10 @@ BEGIN
            @Err = CASE WHEN r.STATUS = 'FAIL' THEN
               @H + N'錯誤資訊</b></p>' + @TABLE
             + N'<tr>' + @TH + N'失敗步驟</th>' + @TD
-            + ISNULL((SELECT TOP (1) CAST(s.STEP_NO AS nvarchar(10)) + N'. ' + s.STEP_NAME
-                      FROM dbo.ETL_RUN_STEP_LOG s WHERE s.RUN_ID = r.RUN_ID AND s.STATUS = 'FAIL'
-                      ORDER BY s.STEP_NO DESC), N'（尚未進入步驟）') + N'</td></tr>'
+            + ISNULL((SELECT TOP (1) CAST(s.SORT_NO AS nvarchar(10)) + N'. ' + s.ITEM_NAME
+                      FROM dbo.ETL_RUN_DETAIL s
+                      WHERE s.RUN_ID = r.RUN_ID AND s.ITEM_TYPE = 'STEP' AND s.STATUS = 'FAIL'
+                      ORDER BY s.SORT_NO DESC), N'（尚未進入步驟）') + N'</td></tr>'
             + N'<tr>' + @TH + N'錯誤代碼 / 位置</th>' + @TD + ISNULL(CAST(r.ERROR_NUMBER AS nvarchar(20)), N'')
             + N' / ' + ISNULL(r.ERROR_PROC, N'') + N' 第 ' + ISNULL(CAST(r.ERROR_LINE AS nvarchar(20)), N'') + N' 行</td></tr>'
             + N'<tr>' + @TH + N'錯誤訊息</th>' + @TD + N'<span style="color:#c82333;">'
@@ -288,16 +292,16 @@ BEGIN
 
     /* 二、日期參數 / 來源表 */
     SET @Params =
-          @TABLE + N'<tr>' + @TH + N'參數</th>' + @TH + N'值</th>' + @TH + N'來源</th>' + @TH + N'說明</th></tr>'
+          @TABLE + N'<tr>' + @TH + N'參數</th>' + @TH + N'值</th>' + @TH + N'來源</th>' + @TH + N'規則｜說明</th></tr>'
         + ISNULL((
-            SELECT N'<tr>' + @TD + p.PARAM_NAME + N'</td>'
-                 + @TD + N'<b>' + ISNULL(p.PARAM_VALUE, N'（空）') + N'</b></td>'
-                 + @TD + CASE p.VALUE_SOURCE WHEN 'AUTO' THEN N'自動推算' WHEN 'MANUAL' THEN N'<b style="color:#c82333;">手動指定</b>'
-                                             WHEN 'DERIVED' THEN N'執行中取得' ELSE p.VALUE_SOURCE END + N'</td>'
-                 + @TD + ISNULL(p.DESCRIPTION, N'') + N'</td></tr>'
-            FROM  dbo.ETL_RUN_PARAM p
-            WHERE p.RUN_ID = @RunId
-            ORDER BY p.SORT_NO, p.PARAM_NAME
+            SELECT N'<tr>' + @TD + p.ITEM_NAME + N'</td>'
+                 + @TD + N'<b>' + ISNULL(p.ITEM_VALUE, N'（空）') + N'</b></td>'
+                 + @TD + CASE p.STATUS WHEN 'AUTO' THEN N'自動推算' WHEN 'MANUAL' THEN N'<b style="color:#c82333;">手動指定</b>'
+                                       WHEN 'DERIVED' THEN N'執行中取得' ELSE p.STATUS END + N'</td>'
+                 + @TD + ISNULL(p.MSG, N'') + N'</td></tr>'
+            FROM  dbo.ETL_RUN_DETAIL p
+            WHERE p.RUN_ID = @RunId AND p.ITEM_TYPE = 'PARAM'
+            ORDER BY p.SORT_NO
             FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), N'')
         + N'</table>';
 
@@ -306,15 +310,15 @@ BEGIN
           @TABLE + N'<tr>' + @TH + N'步驟</th>' + @TH + N'名稱</th>' + @TH + N'狀態</th>'
         + @TH + N'筆數</th>' + @TH + N'秒數</th>' + @TH + N'訊息</th></tr>'
         + ISNULL((
-            SELECT N'<tr>' + @TD + CAST(s.STEP_NO AS nvarchar(10)) + N'</td>'
-                 + @TD + s.STEP_NAME + N'</td>'
+            SELECT N'<tr>' + @TD + CAST(s.SORT_NO AS nvarchar(10)) + N'</td>'
+                 + @TD + s.ITEM_NAME + N'</td>'
                  + @TD + CASE s.STATUS WHEN 'FAIL' THEN N'<b style="color:#c82333;">FAIL</b>' ELSE s.STATUS END + N'</td>'
-                 + @TD + ISNULL(FORMAT(s.ROW_CNT, N'N0', N'en-US'), N'') + N'</td>'
+                 + @TD + ISNULL(FORMAT(s.CUR_VALUE, N'N0', N'en-US'), N'') + N'</td>'
                  + @TD + ISNULL(CAST(s.DURATION_SEC AS nvarchar(20)), N'') + N'</td>'
                  + @TD + REPLACE(REPLACE(ISNULL(s.MSG, N''), N'<', N'&lt;'), N'>', N'&gt;') + N'</td></tr>'
-            FROM  dbo.ETL_RUN_STEP_LOG s
-            WHERE s.RUN_ID = @RunId
-            ORDER BY s.STEP_NO
+            FROM  dbo.ETL_RUN_DETAIL s
+            WHERE s.RUN_ID = @RunId AND s.ITEM_TYPE = 'STEP'
+            ORDER BY s.SORT_NO
             FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), N'')
         + N'</table>';
 
@@ -329,7 +333,7 @@ BEGIN
         + ISNULL(@Detail, N'<p style="font-size:13px;">（本次未產生檢核結果）</p>')
         + @H + N'四、執行步驟</b></p>' + @Steps
         + N'<p style="margin-top:20px;color:#888888;font-size:12px;">此信由 SQL Server Agent 自動寄送｜Log 查詢：'
-        + N'SELECT * FROM ' + DB_NAME() + N'.dbo.ETL_RUN_LOG WHERE RUN_ID = ' + CAST(@RunId AS nvarchar(20)) + N';</p>'
+        + N'SELECT * FROM ' + DB_NAME() + N'.dbo.ETL_RUN_DETAIL WHERE RUN_ID = ' + CAST(@RunId AS nvarchar(20)) + N';</p>'
         + N'</body></html>';
 
     IF @Preview = 1
@@ -411,27 +415,23 @@ BEGIN
             THROW 50002, N'同一支 Job 正在執行中，本次不執行（請等上一次跑完再重跑）', 1;
         SET @HasLock = 1;
 
-        /* 1. 清掉超過保留天數的 Log / 結果 */
+        /* 1. 清掉超過保留天數的 Log */
         IF @KeepDays > 0
         BEGIN
             SET @PurgeBefore = DATEADD(DAY, -@KeepDays, SYSDATETIME());
-            DELETE FROM dbo.ETL_CHECK_RESULT
-             WHERE RUN_ID IN (SELECT RUN_ID FROM dbo.ETL_RUN_LOG WHERE JOB_CODE = @JobCode AND START_TIME < @PurgeBefore);
-            DELETE FROM dbo.ETL_RUN_STEP_LOG
-             WHERE RUN_ID IN (SELECT RUN_ID FROM dbo.ETL_RUN_LOG WHERE JOB_CODE = @JobCode AND START_TIME < @PurgeBefore);
-            DELETE FROM dbo.ETL_RUN_PARAM
+            DELETE FROM dbo.ETL_RUN_DETAIL
              WHERE RUN_ID IN (SELECT RUN_ID FROM dbo.ETL_RUN_LOG WHERE JOB_CODE = @JobCode AND START_TIME < @PurgeBefore);
             DELETE FROM dbo.ETL_RUN_LOG
              WHERE JOB_CODE = @JobCode AND START_TIME < @PurgeBefore;
         END;
 
-        /* 2. 推算日期參數（寫入 ETL_RUN_PARAM） */
+        /* 2. 推算日期參數（寫入 ETL_RUN_DETAIL，ITEM_TYPE = PARAM） */
         EXEC dbo.usp_ETL_StepLog @RunId, 1, N'推算日期參數', 'START';
         EXEC dbo.usp_ETL_ResolveDateParam @RunId;
-        SET @Msg = STUFF((SELECT N', ' + PARAM_NAME + N'=' + ISNULL(PARAM_VALUE, N'NULL')
-                                 + CASE WHEN VALUE_SOURCE = 'MANUAL' THEN N'(手動)' ELSE N'' END
-                          FROM dbo.ETL_RUN_PARAM WHERE RUN_ID = @RunId
-                          ORDER BY SORT_NO, PARAM_NAME
+        SET @Msg = STUFF((SELECT N', ' + ITEM_NAME + N'=' + ISNULL(ITEM_VALUE, N'NULL')
+                                 + CASE WHEN STATUS = 'MANUAL' THEN N'(手動)' ELSE N'' END
+                          FROM dbo.ETL_RUN_DETAIL WHERE RUN_ID = @RunId AND ITEM_TYPE = 'PARAM'
+                          ORDER BY SORT_NO
                           FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, N'');
         EXEC dbo.usp_ETL_StepLog @RunId, 1, NULL, 'END', NULL, @Msg;
 
@@ -440,7 +440,7 @@ BEGIN
 
         /* 4. 結案 */
         UPDATE dbo.ETL_RUN_LOG
-           SET WARN_CNT = (SELECT COUNT(*) FROM dbo.ETL_CHECK_RESULT WHERE RUN_ID = @RunId AND CHECK_STATUS = 'WARN'),
+           SET WARN_CNT = (SELECT COUNT(*) FROM dbo.ETL_RUN_DETAIL WHERE RUN_ID = @RunId AND ITEM_TYPE = 'CHECK' AND STATUS = 'WARN'),
                END_TIME = SYSDATETIME()
          WHERE RUN_ID = @RunId;
 
@@ -464,15 +464,16 @@ BEGIN
         IF XACT_STATE() <> 0
             ROLLBACK TRANSACTION;
 
-        UPDATE dbo.ETL_RUN_STEP_LOG
+        UPDATE dbo.ETL_RUN_DETAIL
            SET STATUS = 'FAIL', END_TIME = SYSDATETIME(), MSG = LEFT(@ErrMsg, 2000)
-         WHERE RUN_ID = @RunId
-           AND STATUS = 'RUNNING';
+         WHERE RUN_ID    = @RunId
+           AND ITEM_TYPE = 'STEP'
+           AND STATUS    = 'RUNNING';
 
         UPDATE dbo.ETL_RUN_LOG
            SET STATUS       = 'FAIL',
                END_TIME     = SYSDATETIME(),
-               WARN_CNT     = (SELECT COUNT(*) FROM dbo.ETL_CHECK_RESULT WHERE RUN_ID = @RunId AND CHECK_STATUS = 'WARN'),
+               WARN_CNT     = (SELECT COUNT(*) FROM dbo.ETL_RUN_DETAIL WHERE RUN_ID = @RunId AND ITEM_TYPE = 'CHECK' AND STATUS = 'WARN'),
                ERROR_NUMBER = @ErrNum,
                ERROR_LINE   = @ErrLine,
                ERROR_PROC   = @ErrProc,

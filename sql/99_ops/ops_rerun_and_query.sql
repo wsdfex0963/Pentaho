@@ -83,10 +83,9 @@ GO
    ===================================================================== */
 DECLARE @RunId bigint = (SELECT MAX(RUN_ID) FROM dbo.ETL_RUN_LOG);   -- 預設最近一次
 
-SELECT * FROM dbo.ETL_RUN_LOG       WHERE RUN_ID = @RunId;                          -- 摘要 / 錯誤 / 寄信狀態
-SELECT * FROM dbo.ETL_RUN_PARAM     WHERE RUN_ID = @RunId ORDER BY SORT_NO;          -- 當次用的日期參數（AUTO / MANUAL / DERIVED）
-SELECT * FROM dbo.ETL_RUN_STEP_LOG  WHERE RUN_ID = @RunId ORDER BY STEP_NO;          -- 每一步耗時、筆數
-SELECT * FROM dbo.ETL_CHECK_RESULT  WHERE RUN_ID = @RunId ORDER BY CHECK_GROUP, SORT_NO;  -- 檢核明細
+SELECT * FROM dbo.ETL_RUN_LOG    WHERE RUN_ID = @RunId;      -- 摘要 / 錯誤 / 寄信狀態
+SELECT * FROM dbo.ETL_RUN_DETAIL WHERE RUN_ID = @RunId       -- 明細：PARAM 日期參數 → STEP 步驟 → CHECK 檢核
+ORDER BY CASE ITEM_TYPE WHEN 'PARAM' THEN 1 WHEN 'STEP' THEN 2 ELSE 3 END, ITEM_GROUP, SORT_NO;
 GO
 
 -- D2. 最近 30 次執行（含失敗原因）
@@ -97,30 +96,31 @@ ORDER BY RUN_ID DESC;
 GO
 
 -- D3. 最近一次的 WARN 項目
-SELECT r.RUN_ID, r.JOB_CODE, c.CHECK_GROUP, c.DIM1, c.DIM2, c.DIM3, c.DIM4, c.DIM5,
-       c.CUR_VALUE, c.PRE_VALUE, c.DIFF_VALUE, c.DIFF_PCT, c.CHECK_MSG
+SELECT r.RUN_ID, r.JOB_CODE, d.ITEM_GROUP, d.ITEM_NAME, d.DIM2, d.DIM3, d.DIM4, d.DIM5,
+       d.CUR_VALUE, d.PRE_VALUE, d.DIFF_VALUE, d.DIFF_PCT, d.MSG
 FROM   dbo.vw_ETL_LAST_RUN r
-JOIN   dbo.ETL_CHECK_RESULT c ON c.RUN_ID = r.RUN_ID
-WHERE  c.CHECK_STATUS = 'WARN'
-ORDER BY r.JOB_CODE, c.CHECK_GROUP, c.SORT_NO;
+JOIN   dbo.ETL_RUN_DETAIL d ON d.RUN_ID = r.RUN_ID
+WHERE  d.ITEM_TYPE = 'CHECK' AND d.STATUS = 'WARN'
+ORDER BY r.JOB_CODE, d.ITEM_GROUP, d.SORT_NO;
 GO
 
 
 /* =====================================================================
    E. 趨勢：同一個檢核項目歷次的數字（資料品質追蹤）
    ---------------------------------------------------------------------
-   CHECK_GROUP：B360_S360_D       → S360_KPI / B360_KPI / DAILY_CNT
+   ITEM_GROUP ：B360_S360_D       → S360_KPI / B360_KPI / DAILY_CNT
                 H360_CUSTGROUP_KPI→ KPI_DAY_VS_MONTHEND / KPI_CONSISTENCY
                 H360_MONTH_CHECK  → MONTH_CNT
    ===================================================================== */
-SELECT l.RUN_ID, l.RUN_DATE, l.STATUS, c.DATA_DATE, c.PRE_DATA_DATE,
-       c.DIM1, c.CUR_VALUE, c.PRE_VALUE, c.DIFF_PCT, c.CHECK_STATUS
-FROM   dbo.ETL_CHECK_RESULT c
-JOIN   dbo.ETL_RUN_LOG l ON l.RUN_ID = c.RUN_ID
-WHERE  l.JOB_CODE    = 'H360_MONTH_CHECK'
-  AND  c.CHECK_GROUP = 'MONTH_CNT'
+SELECT l.RUN_ID, l.RUN_DATE, l.STATUS AS RUN_STATUS, d.DATA_DATE, d.PRE_DATA_DATE,
+       d.ITEM_NAME, d.CUR_VALUE, d.PRE_VALUE, d.DIFF_PCT, d.STATUS
+FROM   dbo.ETL_RUN_DETAIL d
+JOIN   dbo.ETL_RUN_LOG l ON l.RUN_ID = d.RUN_ID
+WHERE  l.JOB_CODE   = 'H360_MONTH_CHECK'
+  AND  d.ITEM_TYPE  = 'CHECK'
+  AND  d.ITEM_GROUP = 'MONTH_CNT'
   AND  l.STATUS IN ('SUCCESS', 'WARN')
-ORDER BY c.DIM1, c.DATA_DATE DESC;
+ORDER BY d.ITEM_NAME, d.DATA_DATE DESC;
 GO
 
 
