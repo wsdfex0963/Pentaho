@@ -1,0 +1,3 @@
+# SQL 檔：Windows / SSMS 慣用 CRLF；檔案本身是 UTF-8 with BOM（SSMS 才不會把中文當 Big5 讀）
+*.sql   text eol=crlf
+*.md    text eol=lf
